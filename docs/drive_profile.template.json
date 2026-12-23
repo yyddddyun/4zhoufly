@@ -1,0 +1,10 @@
+{
+  "board": "ToyFC-1S-M1FR-M2FL-M3RL-M4RR",
+  "idle": null,
+  "hover": null,
+  "ceiling": null,
+  "cutoff_mv": null,
+  "land_mv": null,
+  "arm_mv": null,
+  "max_mv": null
+}

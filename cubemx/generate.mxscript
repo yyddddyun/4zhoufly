@@ -1,0 +1,7 @@
+config load C:\Users\28747\Documents\BOOK\ToyFC\cubemx\ToyFC\ToyFC.ioc
+project name ToyFC
+project path C:\Users\28747\Documents\BOOK\ToyFC\cubemx
+project toolchain CMake
+project compiler GCC
+project generate
+exit
