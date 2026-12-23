@@ -1,0 +1,27 @@
+{
+    "STM32-Program-1-Click.elfSearchPaths": [
+        "build"
+    ],
+    "STM32-Program-1-Click.firmwareExtensions": [
+        ".hex"
+    ],
+    "search.exclude": {
+        "legacy/**": true,
+        "build/**": true
+    },
+    "files.watcherExclude": {
+        "**/CMakeFiles/**": true,
+        "**/build/tests/**": true
+    },
+    "cmake.cmakePath": "cube-cmake",
+    "cmake.configureOnOpen": true,
+    "cmake.preferredGenerators": [
+        "Ninja"
+    ],
+    "stm32flash.buildDir": "build",
+    "cmake.useCMakePresets": "always",
+    "cmake.saveBeforeBuild": true,
+    "cmake.configureArgs": [
+        "-DCMAKE_COMMAND=cube-cmake"
+    ]
+}
