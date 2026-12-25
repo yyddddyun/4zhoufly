@@ -64,7 +64,7 @@ static bool limits(void)
         }
         if (i==40) { if (peak!=0) return false; continue; }
         float b[4]={-d[0]+d[1]+d[2]-d[3], -d[0]-d[1]+d[2]+d[3],
-                    -d[0]+d[1]-d[2]+d[3], d[0]+d[1]+d[2]+d[3]};
+                    d[0]-d[1]+d[2]-d[3], d[0]+d[1]+d[2]+d[3]};
         float w[4]={x,y,z,h};
         float scale=0;
         for (int k=0;k<4;k++) if (w[k]) scale=b[k]*w[k];
@@ -132,8 +132,8 @@ int main(void)
     check(direction(0,-1,-1, 1, 1,-1),"left low: M2 M3 positive");
     check(direction(1, 1, 1, 1,-1,-1),"nose low: M1 M2 positive");
     check(direction(1,-1,-1,-1, 1, 1),"tail low: M3 M4 positive");
-    check(direction(2, 1, 1,-1, 1,-1),"relative nose left: negative yaw correction");
-    check(direction(2,-1,-1, 1,-1, 1),"relative nose right: positive yaw correction");
+    check(direction(2, 1,-1, 1,-1, 1),"relative nose left: raise CCW M2/M4");
+    check(direction(2,-1, 1,-1, 1,-1),"relative nose right: raise CW M1/M3");
     check(direction(3, 1,-1,-1,-1,-1),"above target: all negative");
     check(direction(3,-1, 1, 1, 1, 1),"below target: all positive");
     check(limits(),"81 signed combinations: bounds, zero and ratios");

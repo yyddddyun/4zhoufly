@@ -190,7 +190,7 @@ static void advance(Plant *s, float gain, float lag, float external_accel)
     for (int i=0;i<4;++i) d[i]+=dt/(dt+lag)*(r.mix.delta[i]-d[i]);
     // Reconstruct moments from physical positions, not the config.h indices.
     float x=.25f*(-d[0]+d[1]+d[2]-d[3]), y=.25f*(-d[0]-d[1]+d[2]+d[3]);
-    float z=.25f*(-d[0]+d[1]-d[2]+d[3]), h=.25f*(d[0]+d[1]+d[2]+d[3]);
+    float z=.25f*(d[0]-d[1]+d[2]-d[3]), h=.25f*(d[0]+d[1]+d[2]+d[3]);
     Vec w=s->w;
     w.x+=dt*(3400*x-1.5f*w.x);
     w.y+=dt*(3400*y-1.5f*w.y);

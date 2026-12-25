@@ -78,8 +78,8 @@
  *   0 = front-left (FL), 1 = front-right (FR),
  *   2 = rear-right (RR),  3 = rear-left (RL).
  * Top view, PCB arrow forward. Values are TIM2 channel numbers minus 1.
- * Front: M2 CW  | M1 CCW
- * Rear:  M3 CCW | M4 CW
+ * Front: M2 CCW | M1 CW
+ * Rear:  M3 CW  | M4 CCW
  */
 #define MOTOR_PIN_FL 1  /* MOTOR2, PA1 */
 #define MOTOR_PIN_FR 0  /* MOTOR1, PA0 */

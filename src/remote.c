@@ -12,23 +12,22 @@ void remote_init(Remote *rc)
                    .target = {.q.w = 1.f, .stationary_bench = true}};
 }
 
-static float axis(unsigned raw, unsigned deadband)
+static float axis(uint8_t raw)
 {
-    int d = (int)raw - 50;
-    int mag = d < 0 ? -d : d;
-    if (mag <= (int)deadband) return 0.f;
-    float f = (float)(mag - (int)deadband) / (float)(50u - deadband);
-    return d < 0 ? -f : f;
+    int dir = stick_direction(raw);
+    if (!dir) return 0.f;
+    return (float)(raw - 50 - dir * STICK_DEADBAND) / (50 - STICK_DEADBAND);
 }
 
 float remote_lift(const Remote *rc)
 {
-    return axis(rc->sticks.lift, 5);
+    return axis(rc->sticks.lift);
 }
 
 static bool centered(Sticks s)
 {
-    return !axis(s.lift,5) && !axis(s.yaw,5) && !axis(s.pitch,5) && !axis(s.roll,5);
+    return !stick_direction(s.lift) && !stick_direction(s.yaw) &&
+           !stick_direction(s.pitch) && !stick_direction(s.roll);
 }
 
 static void lock(Remote *rc)
@@ -130,7 +129,7 @@ void remote_rotation(Remote *rc, const Pipeline *p, float dt, float authority)
     }
     // High stick turns right in FLU. Quaternion increment uses half the angle.
     const float full_dps = MANUAL_THROTTLE ? yaw_stick_dps : 60.f;
-    float a = -(full_dps * (3.14159265f / 360.f)) * axis(rc->sticks.yaw,5) * dt * authority;
+    float a = -(full_dps * (3.14159265f / 360.f)) * axis(rc->sticks.yaw) * dt * authority;
     rc->target.freeze_yaw_i = a != 0.f;
     Quat h = rc->heading;
     if (a != 0.f)
@@ -153,7 +152,7 @@ void remote_rotation(Remote *rc, const Pipeline *p, float dt, float authority)
 
     // One horizontal rotation vector, not two independent angle limits.
     // Manual flight: sin(30 deg / 2); other profiles use 20 degrees.
-    float x = axis(rc->sticks.roll,5), y = axis(rc->sticks.pitch,5);
+    float x = axis(rc->sticks.roll), y = axis(rc->sticks.pitch);
     float r2 = x*x + y*y;
     float k = MANUAL_THROTTLE && authority==1.f ? .258819045f : .173648178f * authority;
     if (r2 > 1.f) k /= sqrtf(r2);

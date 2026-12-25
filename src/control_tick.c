@@ -22,10 +22,10 @@ bool allocate_corrections(ControlOut demand, Allocation *out)
         return false;
     // PWM increments: vertical PID +/- roll +/- pitch +/- yaw (body FLU).
     float *d = out->delta;
-    d[MOTOR_PIN_FR] = h - t.x - t.y - t.z;  // M1
-    d[MOTOR_PIN_FL] = h + t.x - t.y + t.z;  // M2
-    d[MOTOR_PIN_RL] = h + t.x + t.y - t.z;  // M3
-    d[MOTOR_PIN_RR] = h - t.x + t.y + t.z;  // M4
+    d[MOTOR_PIN_FR] = h - t.x - t.y + t.z;  // M1
+    d[MOTOR_PIN_FL] = h + t.x - t.y - t.z;  // M2
+    d[MOTOR_PIN_RL] = h + t.x + t.y + t.z;  // M3
+    d[MOTOR_PIN_RR] = h - t.x + t.y - t.z;  // M4
     out->scale = 1.f;
 #if !MANUAL_THROTTLE
     // Legacy bench/automatic paths have no per-motor duty clipping here.

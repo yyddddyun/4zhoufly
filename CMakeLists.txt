@@ -109,7 +109,7 @@ set_target_properties(toyfc PROPERTIES
     OUTPUT_NAME "toyfc"
     # The programmer extension watches .axf and .bin even with a HEX filter.
     # Keep the linker's intermediate image out of its firmware picker.
-    SUFFIX ".linked"
+    SUFFIX ".elf"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     C_STANDARD 11
     C_STANDARD_REQUIRED ON

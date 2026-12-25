@@ -21,6 +21,13 @@ typedef struct {
     Setpoint target;
 } Remote;
 
+// Shared by flight commands, recenter detection and height telemetry.
+enum { STICK_DEADBAND = 5 };
+static inline int stick_direction(uint8_t channel)
+{
+    return channel < 50 - STICK_DEADBAND ? -1 : channel > 50 + STICK_DEADBAND ? 1 : 0;
+}
+
 void remote_init(Remote *rc);
 void remote_disarm(Remote *rc, Pipeline *p);
 bool remote_receive(Remote *rc, const uint8_t *packet, uint32_t length, uint32_t now_ms);

@@ -8,10 +8,18 @@ typedef struct { uint8_t b[34]; } SampleBytes;
 static SampleBytes ring[PID_TRACE_SAMPLES], preview;
 static unsigned head, count, cursor, passes, after_center;
 static uint32_t session;
-static bool was_armed, triggered, preview_half;
+static bool was_armed, preview_half;
 static uint32_t preview_id;
 static unsigned interval_us, skipped;
-enum { STRIDE = RF_PID_HEIGHT ? 5 : 1, AFTER_CENTER = RF_PID_HEIGHT ? 300 : 313 };
+#if RF_PID_HEIGHT
+enum { STRIDE = 5, MOVE_US = 80000, AFTER_CENTER = 150 }; // 3 s after the release sample
+static enum { BEFORE_HOLD, IN_HOLD, LEFT_HOLD, AFTER_RELEASE } window;
+static unsigned move_us;
+static bool moving;
+#else
+enum { STRIDE = 1, AFTER_CENTER = 313 };
+static bool triggered;
+#endif
 enum { HALF = 1u << 9, LAST = 1u << 10, LIVE = 1u << 11, REPEATS = 3 };
 _Static_assert(PID_TRACE_SAMPLES < HALF && CONTROL_HZ == 250, "check PID trace timing");
 
@@ -34,7 +42,7 @@ static uint8_t fixed(uint8_t *p, float value)
 }
 
 #if RF_PID_HEIGHT
-// '@' v1: <H14h4B, 34 bytes. All values are from ONE control tick, not
+// '#': <H12h2H4B, 34 bytes. All values are from ONE control tick, not
 // averages. dt_us spans the recorded interval, including the skipped ticks.
 static void sample(SampleBytes *out, const Pipeline *p, Vec gyro, const Drive *drive,
                    const Remote *rc, float mix_scale, uint32_t dt_us)
@@ -68,10 +76,26 @@ static void sample(SampleBytes *out, const Pipeline *p, Vec gyro, const Drive *d
     flags |= fixed(b+20, closed ? drive->height_trace.pid * 10000.f : 0.f);
     flags |= fixed(b+22, req * 10000.f);
     flags |= fixed(b+24, h * 10000.f);
-    flags |= fixed(b+26, armed ? drive->height_trace.base_pm * 10.f : 0.f);
+    if (hold) {
+        // The closed-loop base is an integer permille. Use the other 6 bits
+        // for tilt >5 deg, completed tilt dwell, lateral cue and release.
+        unsigned base = (unsigned)drive->height_trace.base_pm;
+        unsigned tilt = p->attitude.R[2][2] < .9961947f;
+        unsigned dwell = drive->lean_s >= .080f;
+        unsigned lateral = (unsigned)(v->lateral * 7.f + .5f);
+        unsigned release = window == AFTER_RELEASE && after_center == 0;
+        put16(b+26, (uint16_t)(base | (tilt << 10) | (dwell << 11) |
+                               (lateral << 12) | (release << 15)));
+    } else {
+        flags |= fixed(b+26, armed ? drive->height_trace.base_pm * 10.f : 0.f);
+    }
     const uint32_t *m = drive->report.duty;
-    put16(b+28, (uint16_t)(m[0]+m[1]+m[2]+m[3]));
-    b[30] = rc->sticks.lift;
+    // Sum <= 4000. High nibble: two bits per axis, 1/2/3 = -/0/+, 0 = legacy.
+    unsigned roll = 2 + stick_direction(rc->sticks.roll);
+    unsigned pitch = 2 + stick_direction(rc->sticks.pitch);
+    unsigned sum = m[0]+m[1]+m[2]+m[3];
+    put16(b+28, (uint16_t)(sum | (roll << 12) | (pitch << 14)));
+    b[30] = rc->sticks.lift | (v->recenter > 0.f ? 128u : 0u);
     b[31] = v->age >= 1.02f ? 255u : (uint8_t)(v->age * 250.f + .5f);
     b[32] = (uint8_t)(mix_scale * 255.f + .5f);
     b[33] = flags;
@@ -117,14 +141,14 @@ static void encode(uint8_t *line, const SampleBytes *s, uint32_t tag)
     raw[2] = (uint8_t)(tag >> 16);
     unsigned offset = tag & HALF ? 17 : 0;
     for (unsigned i = 0; i < 17; ++i) raw[3 + i] = s->b[offset + i];
-    uint8_t crc = RF_PID_HEIGHT ? '@' : 0; // distinct CRC seed; keep legacy '!' unchanged
+    uint8_t crc = RF_PID_HEIGHT ? '#' : 0;
     for (unsigned i = 0; i < 20; ++i) {
         crc ^= raw[i];
         for (unsigned bit = 0; bit < 8; ++bit)
             crc = (uint8_t)((crc << 1) ^ ((crc & 128u) ? 7u : 0u));
     }
     raw[20] = crc;
-    *line++ = RF_PID_HEIGHT ? '@' : '!';
+    *line++ = RF_PID_HEIGHT ? '#' : '!';
     for (unsigned i = 0; i < sizeof(raw); i += 3) {
         unsigned v = (raw[i] << 16) | (raw[i+1] << 8) | raw[i+2];
         *line++ = alphabet[v >> 18];
@@ -136,35 +160,74 @@ static void encode(uint8_t *line, const SampleBytes *s, uint32_t tag)
     *line = '\n';
 }
 
+static void reset_capture(void)
+{
+    head = count = after_center = interval_us = skipped = 0;
+#if RF_PID_HEIGHT
+    window = BEFORE_HOLD;
+    move_us = 0;
+    moving = false;
+#else
+    triggered = false;
+#endif
+}
+
 bool pid_trace_tick(uint8_t line[PID_TRACE_LINE], uint32_t tick, uint32_t dt_us,
                     const Drive *drive, const Remote *rc, const Pipeline *p,
                     Vec gyro, float mix_scale)
 {
     if (rc->safety == RC_ARMED) {
         if (!was_armed) {
-            head = count = passes = after_center = 0;
-            interval_us = skipped = 0;
-            triggered = preview_half = false;
+            reset_capture();
+            passes = 0;
+            preview_half = false;
             session = (tick & 4095u) << 12;
             was_armed = true;
         }
         if (!drive->lift_started || !p->control_valid || !p->attitude_valid) {
             // Discard a sub-threshold nudge; never concatenate across an idle gap.
-            head = count = after_center = 0;
-            interval_us = skipped = 0;
-            triggered = false;
+            reset_capture();
             return false;
         }
-        // Keep the first centered hover, not the subsequent slow descent/landing.
-        // Without height feedback retain the latest contiguous powered segment.
+#if RF_PID_HEIGHT
+        // Track the actual stick edge at 250 Hz even when the controller's
+        // pressure guard did not activate. Capture its aftermath in any mode.
+        bool edge = false;
+        if (window == AFTER_RELEASE) {
+            if (after_center >= AFTER_CENTER) return false;
+        } else if (rc->tracking_height && p->height_valid && !rc->target.manual_collective) {
+            // A resumed hold starts a new contiguous segment, never splice in a gap.
+            if (window == LEFT_HOLD) reset_capture();
+            edge = window == BEFORE_HOLD;
+            window = IN_HOLD;
+            bool deflected = stick_direction(rc->sticks.roll) || stick_direction(rc->sticks.pitch);
+            // dt_us describes the interval spent at the PREVIOUS stick value.
+            if (moving && move_us < MOVE_US) move_us += dt_us;
+            if (!deflected) {
+                if (move_us >= MOVE_US) {
+                    window = AFTER_RELEASE;
+                    edge = true;
+                }
+                move_us = 0;
+            }
+            moving = deflected;
+        } else if (window != BEFORE_HOLD) {
+            // No release: retain the last hover through the descent and landing.
+            window = LEFT_HOLD;
+            return false;
+        }
+        interval_us += dt_us;
+        if (count && !edge && ++skipped < STRIDE) return false;
+        if (window == AFTER_RELEASE && !edge) ++after_center;
+#else
+        // Attitude traces still freeze on the first centered hover.
         if (count == PID_TRACE_SAMPLES && after_center >= AFTER_CENTER) return false;
-        // Include the exact tick that captured the height, even between two
-        // 50 Hz sample slots. Never decimate the 250 Hz controller itself.
         interval_us += dt_us;
         bool edge = !triggered && rc->tracking_height;
         if (count && !edge && ++skipped < STRIDE) return false;
         if (rc->tracking_height) triggered = true;
         if (triggered) ++after_center;
+#endif
         sample(&ring[head], p, gyro, drive, rc, mix_scale, interval_us);
         interval_us = skipped = 0;
         head = (head + 1) % PID_TRACE_SAMPLES;

@@ -31,7 +31,7 @@ static bool pressure_ok(float pa)
 static void start_track(Vertical *s, float z, float variance)
 {
     s->baro_z = s->z = z;
-    s->vz = s->age = s->baro_residual = s->lateral = 0.f;
+    s->vz = s->age = s->baro_residual = s->lateral = s->recenter = 0.f;
     s->zz = variance;
     s->zv = s->zb = s->vb = 0.f;
     s->vv = 0.25f;
@@ -135,6 +135,9 @@ static bool observe(Vertical *s, float pa)
     // 8x and prevent the same disturbance from triggering the fast gain path.
     // Keep the physical innovation intact for the actual Kalman correction.
     float trust = 1.f / (1.f + 7.f*s->lateral);
+    // The two cues can describe the same airflow. Never stack their penalties.
+    float release_trust = 1.f - .875f*s->recenter;
+    if (release_trust < trust) trust = release_trust;
     s->baro_residual += confidence * alpha * (trust*innovation - s->baro_residual);
     weight *= confidence * trust;
     float inv = 1.f/(baro_var + weight*s->zz);
@@ -163,7 +166,8 @@ static bool sane(const Vertical *s)
            within(s->zv, 1.e5f) && within(s->zb, 1.e4f) && within(s->vb, 1.e4f) &&
            s->zz >= 0.f && s->vv >= 0.f && s->bb >= 0.f &&
            within(s->age, 1.e4f) && s->age >= 0.f && within(s->baro_z, 5000.f) &&
-           within(s->baro_residual, 4.f) && within(s->lateral, 1.f) && s->lateral >= 0.f;
+           within(s->baro_residual, 4.f) && within(s->lateral, 1.f) && s->lateral >= 0.f &&
+           within(s->recenter, 1.f) && s->recenter >= 0.f;
 }
 
 bool vertical_step(Vertical *s, const Attitude *att, Vec a, float dt,
