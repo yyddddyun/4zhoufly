@@ -15,6 +15,7 @@ from datetime import datetime
 BUILD = Path(__file__).resolve().parents[1] / "build"
 AXES = ("roll", "pitch", "yaw")
 HALF, LAST, LIVE = 512, 1024, 2048
+HEIGHT_MARKERS = (b"@", b"#")
 
 # Use the Windows serial driver without pyserial. No UART writes or AT commands.
 SERIAL = r"""
@@ -58,7 +59,7 @@ def unpack(data):
     if not (0.99 < sum(x*x for x in q) < 1.01 and dt and max(pwm) <= 1000):
         return None
     m1, m2, m3, m4 = pwm
-    applied = [(-m1+m2+m3-m4)/4, (-m1-m2+m3+m4)/4, (-m1+m2-m3+m4)/4]
+    applied = [(-m1+m2+m3-m4)/4, (-m1-m2+m3+m4)/4, (m1-m2+m3-m4)/4]
     row = dict(dt_us=dt, mix_scale=scale / 255, common_pm=sum(pwm)/4)
     row.update(zip(("qw", "qx", "qy", "qz"), q))
     for i, axis in enumerate(AXES):
@@ -69,17 +70,31 @@ def unpack(data):
     return row
 
 
-def unpack_height(data):
-    """Decode the '@' record in pid_trace.c. Blanks are not zero setpoints."""
+def unpack_height(data, marker=b"@"):
+    """Decode both height formats. Unknown measurements stay blank."""
     (dt, target, z, baro, speed, vz, az, p, i, d, pid, request, h, base,
-     pwm_sum, lift, age, scale, flags) = struct.unpack("<H14h4B", data)
+     packed, lift, age, scale, flags) = struct.unpack("<H12h2H4B", data)
+    pwm_sum, roll, pitch = packed & 4095, (packed >> 12) & 3, packed >> 14
+    recenter, lift = lift >> 7, lift & 127
+    # Old recordings have zero in all five extension bits.
+    if bool(roll) != bool(pitch) or (recenter and not roll):
+        return None
     valid, closed, hold = (bool(flags & bit) for bit in (1, 2, 4))
-    if (not dt or lift > 100 or not 0 <= pwm_sum <= 4000 or
+    tilt = dwell = lateral = release = None
+    if marker == b"#" and hold:
+        tilt, dwell = (base >> 10) & 1, (base >> 11) & 1
+        lateral, release = ((base >> 12) & 7)/7, base >> 15
+        base = (base & 1023)*10
+    if (not dt or lift > 100 or base > 10000 or not 0 <= pwm_sum <= 4000 or
             (hold and not closed) or (closed and not valid) or (flags & 48) == 48):
         return None
     return dict(
         dt_us=dt, mode="hold" if hold else ("speed" if closed else "manual"),
-        lift=lift, height_valid=int(valid), handoff=int(bool(flags & 8)),
+        capture_mode="xy_release" if marker == b"#" else "first_hold",
+        lift=lift, roll_dir=roll-2 if roll else None, pitch_dir=pitch-2 if pitch else None,
+        recenter_active=recenter if roll else None,
+        tilt_over_5deg=tilt, lean_confirmed=dwell, lateral=lateral, xy_release=release,
+        height_valid=int(valid), handoff=int(bool(flags & 8)),
         z_sp_m=target/1000 if hold else None, z_m=z/1000 if valid else None,
         z_error_m=(target-z)/1000 if hold else None,
         baro_z_m=baro/1000 if valid else None, baro_age_ms=age*4,
@@ -106,11 +121,10 @@ class Receiver:
 
     def feed(self, line):
         # Resynchronize at the next marker even after losing a newline.
-        for marker, payload in re.findall(rb"([!@])([A-Za-z0-9+/]{28})", line):
+        for marker, payload in re.findall(rb"([!@#])([A-Za-z0-9+/]{28})", line):
             raw = base64.b64decode(payload)
-            height = marker == b"@"
-            decode = unpack_height if height else unpack
-            if crc8(raw[:-1], ord("@") if height else 0) != raw[-1]:
+            height = marker in HEIGHT_MARKERS
+            if crc8(raw[:-1], marker[0] if height else 0) != raw[-1]:
                 self.bad += 1
                 continue
             tag = int.from_bytes(raw[:3], "little")
@@ -120,7 +134,8 @@ class Receiver:
                 if not side:
                     self.preview = (marker, tag, raw[3:20])
                 elif self.preview and self.preview[:2] == (marker, tag ^ HALF):
-                    row = decode(self.preview[2] + raw[3:20])
+                    data = self.preview[2] + raw[3:20]
+                    row = unpack_height(data, marker) if height else unpack(data)
                     self.preview = None
                     if row is not None:
                         yield "preview", row
@@ -140,7 +155,8 @@ class Receiver:
             pair = self.parts.setdefault(index, [None, None])
             pair[side] = raw[3:20]
             if all(pair):
-                row = decode(pair[0] + pair[1])
+                data = pair[0] + pair[1]
+                row = unpack_height(data, marker) if height else unpack(data)
                 del self.parts[index]
                 if row is None:
                     self.bad += 1
@@ -173,9 +189,44 @@ def peak_hz(values, dt):
     return k / duration
 
 
+def report_motion(rows):
+    """Describe the first recorded return without inferring true altitude."""
+    if rows[0]["roll_dir"] is None:
+        print("No right-stick data in this legacy recording.")
+        return
+    start = None
+    for i, row in enumerate(rows):
+        if row["mode"] != "hold":
+            start = None
+        elif row["roll_dir"] or row["pitch_dir"]:
+            if start is None:
+                start = i
+        elif start is not None:
+            moved = rows[start:i]
+            duration = row["t_s"] - moved[0]["t_s"]
+            start = None
+            if row["xy_release"] == 0 or (row["xy_release"] is None and duration < .079):
+                continue
+            axes = "+".join(a for a in ("roll", "pitch") if any(m[a+"_dir"] for m in moved))
+            print(f"XY {axes} release at {row['t_s']:.3f}s, observed input {duration:.3f}s, "
+                  f"recenter_active={row['recenter_active']}")
+            if moved[0]["lateral"] is not None:
+                print(f"Hold: lean_confirmed={max(m['lean_confirmed'] for m in moved)}, "
+                      f"max lateral={max(m['lateral'] for m in moved):.2f}")
+            for label, group in (("moving", moved), ("after", rows[i:i+51])):
+                valid = [m for m in group if m["mode"] == "hold" and not m["trace_clipped"]]
+                if valid:
+                    gaps = [m["baro_z_m"]-m["z_m"] for m in valid]
+                    pwm = [m["common_pm"]/10 for m in valid]
+                    print(f"{label}: baro minus estimate {min(gaps):+.3f}..{max(gaps):+.3f} m, "
+                          f"mean motor PWM {min(pwm):.1f}..{max(pwm):.1f}%")
+            return
+    print("No sustained right-stick release found in this trace.")
+
+
 def save(rx, path):
     rows = [dict(index=i, **rx.rows[i]) for i in sorted(rx.rows)]
-    if rx.marker == b"@":
+    if rx.marker in HEIGHT_MARKERS:
         # Each contiguous run has its own MCU time origin. Never close a gap
         # by assuming samples that were not received lasted exactly 20 ms.
         segment = elapsed = 0
@@ -198,7 +249,8 @@ def save(rx, path):
     if not rx.complete:
         print("Incomplete recording: no spectrum or PID estimate.")
         return
-    if rx.marker == b"@":
+    if rx.marker in HEIGHT_MARKERS:
+        report_motion(rows)
         hold = [r for r in rows if r["mode"] == "hold" and not r["trace_clipped"]]
         print(f"Height PID: {rows[-1]['t_s']:.3f} s, hold={len(hold)}, "
               f"clipped telemetry={sum(r['trace_clipped'] for r in rows)}")
@@ -233,7 +285,8 @@ def receive(stream, output, probe):
                 live += 1
                 if live in (1, 10):
                     if "height_valid" in row:
-                        print(f"Height preview {live}: valid={row['height_valid']} "
+                        print(f"Height preview {live}: capture={row['capture_mode']} valid={row['height_valid']} "
+                              f"roll_dir={row['roll_dir']} pitch_dir={row['pitch_dir']} "
                               f"z={row['z_m']} m, baro={row['baro_z_m']} m, "
                               f"vz={row['vz_mps']} m/s", flush=True)
                     else:
@@ -243,7 +296,7 @@ def receive(stream, output, probe):
                     return 0
             elif not probe:
                 if len(rx.rows) == 1 or len(rx.rows) % 50 == 0:
-                    mode = "height" if rx.marker == b"@" else "attitude"
+                    mode = "height" if rx.marker in HEIGHT_MARKERS else "attitude"
                     print(f"Receiving {mode}: {len(rx.rows)} unique samples", flush=True)
                 if rx.complete:
                     save(rx, output)

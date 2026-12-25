@@ -47,14 +47,14 @@ static float mean_pwm(void)
 static float applied_yaw(void)
 {
     const uint32_t *m = motor.report.duty;
-    return .25f * ((float)m[1] + m[3] - m[0] - m[2]);
+    return .25f * ((float)m[0] + m[2] - m[1] - m[3]);
 }
 
 static bool direct_pwm(float base)
 {
     Vec t = p.output.torque;
     float common = fmaxf(0.f, base + 1000.f*p.output.thrust_delta);
-    float attitude[] = {-t.x-t.y-t.z, t.x-t.y+t.z, t.x+t.y-t.z, -t.x+t.y+t.z};
+    float attitude[] = {-t.x-t.y+t.z, t.x-t.y-t.z, t.x+t.y+t.z, -t.x+t.y-t.z};
     const uint32_t *m = motor.report.duty;
     float r = .25f * ((float)m[1] + m[2] - m[0] - m[3]);
     float q = .25f * ((float)m[2] + m[3] - m[0] - m[1]);
@@ -150,8 +150,8 @@ static void controls(void)
 {
     Allocation a;
     check(allocate_corrections((ControlOut){.thrust_delta=.2f, .torque={.6f,.4f,.05f}}, &a)
-          && a.scale == 1.f && fabsf(a.delta[0]+.85f)<1e-5f && fabsf(a.delta[1]-.45f)<1e-5f
-          && fabsf(a.delta[2]-1.15f)<1e-5f && fabsf(a.delta[3]-.05f)<1e-5f,
+          && a.scale == 1.f && fabsf(a.delta[0]+.75f)<1e-5f && fabsf(a.delta[1]-.35f)<1e-5f
+          && fabsf(a.delta[2]-1.25f)<1e-5f && fabsf(a.delta[3]+.05f)<1e-5f,
           "M3 correction above 100 percent does not shrink M1/M2/M4");
     reset();
     run(1200, KEY_ARM, 0);
@@ -188,7 +188,8 @@ static void controls(void)
     run(60, 0, 0);
     check(fabsf(mean_pwm() - EXPECTED_HOLD_MAX) <= .51f && direct_pwm(300.f) &&
           mix.scale > 0.f && p.output.torque.z < 0 && applied_yaw() < 0.f &&
-          motor.report.duty[2] == 1000 && motor.report.duty[0] < motor.collective,
+          (motor.report.duty[1] == 1000 || motor.report.duty[3] == 1000) &&
+          motor.report.duty[0] < motor.collective,
           "full climb: retain roll/pitch authority and protect requested yaw");
     center();
     adc[AX_LIFT] = 0;
@@ -376,10 +377,18 @@ static void yaw_control(void)
 {
     for (int sign = -1; sign <= 1; sign += 2) {
         fly();
-        // Learn trim below the 300 permille mixer rail (5 deg now saturates).
+        // At the current gains 2 deg requests ~417 permille, over the 300 available.
         p.attitude.q = (Quat){.w=.999847695f, .z=sign*.017452406f}; // 2 deg
+        tick(0, 0);
+        const uint32_t *m = motor.report.duty;
+        check(mix.scale < 1.f && p.pid.z.integral == 0.f && direct_pwm(300.f) &&
+              m[0] == m[2] && m[1] == m[3] && (sign > 0 ? m[1] > m[0] : m[0] > m[1]),
+              "saturated yaw: left error raises M2/M4, right raises M1/M3, no windup");
+        // Learn trim at 1 deg, below the mixer rail in both directions.
+        const float half_sine = .0087265355f;
+        p.attitude.q = (Quat){.w=.999961923f, .z=sign*half_sine};
         run(80, 0, 0);
-        float expected = fminf(yaw_pid.i_limit, .080f * yaw_pid.ki * 2.f * yaw_p * .017452406f);
+        float expected = fminf(yaw_pid.i_limit, .080f * yaw_pid.ki * 2.f * yaw_p * half_sine);
         check(mix.scale == 1.f && fabsf(p.pid.z.integral + sign * expected) < 1.e-6f && sign*applied_yaw() < 0.f,
               "centered yaw accumulates signed trim at the configured rate");
         float trim = p.pid.z.integral;
@@ -466,9 +475,9 @@ static void independent_height_and_yaw(void)
               "full descent: bidirectional braking survives, spin cancels landing");
     }
     // Force real rail contact at the current deg/s gains, not a sub-degree nudge.
-    imu = (Sample){.a.z=1.f, .g={100.f,50.f,-10.f}};
+    imu = (Sample){.a.z=1.f, .g={100.f,50.f,10.f}};
     mix = drive_tick(&motor, &rc, &p, now, .004f, &imu, false, 0.f);
-    check(mean_pwm() == EXPECTED_HOLD_MIN && applied_yaw() > 0.f && motor.report.duty[2] == 0 &&
+    check(mean_pwm() == EXPECTED_HOLD_MIN && applied_yaw() < 0.f && motor.report.duty[2] == 0 &&
           mix.scale > 0.f && direct_pwm(base), "descent reserve is not a per-motor floor");
 
     for (int sign = -1; sign <= 1; sign += 2) {
@@ -923,6 +932,93 @@ static void landing_cancel(void)
           "AUX2 remains immediate during landing confirmation");
 }
 
+// Prescribed motion, not a thrust model. Keep the receiver fresh and the
+// pressure rate at 50 Hz while driving the real 250 Hz manual control path.
+static void xy_sample(Sample imu, int i, float dp)
+{
+    rc.last_ms = now;
+    mix = drive_tick(&motor, &rc, &p, now, .004f, &imu, i%5 == 0, 101325.f+dp);
+    now += 4;
+    if (rc.safety != RC_ARMED || !p.control_valid) invalid++;
+}
+
+static void recenter(void)
+{
+    fly();
+    for (int i=1; i<=250; i++) xy_sample(level, i, 0.f);
+    const Drive start = motor;
+    const Pipeline initial = p;
+    const Remote neutral = rc;
+    const unsigned t0 = now;
+    const float base = DRIVE_hold_base_permille;
+    bool pulse = true, recovery = true, clean = true;
+    for (int pitch=0; pitch<=1; pitch++) for (int sign=-1; sign<=1; sign+=2)
+    for (int dp=-1; dp<=1; dp++) {
+        motor=start; p=initial; rc=neutral; now=t0;
+        if (pitch) rc.sticks.pitch=50+sign*28;
+        else rc.sticks.roll=50+sign*28;
+        remote_rotation(&rc,&p,.004f,1.f);
+        Quat q = p.attitude.q = rc.target.q;
+        float lean = 2.f*asinf(pitch ? q.y : q.x);
+        // Hold ~15 degrees with no horizontal acceleration. Return to
+        // level in 200 ms. Pressure deviates only during those 200 ms.
+        for (int i=-149; i<=500; ++i) {
+            if (i==1) rc.sticks.roll=rc.sticks.pitch=50;
+            float angle = i<=0 ? lean : i>=50 ? 0.f : lean*(50-i)/50.f;
+            float rate = i>0 && i<=50 ? -lean*57.29577951f/.2f : 0.f;
+            Sample imu = {.a.z=cosf(angle)};
+            if (pitch) { imu.a.x=-sinf(angle); imu.g.y=rate; }
+            else { imu.a.y=sinf(angle); imu.g.x=rate; }
+            xy_sample(imu,i,i>0 && i<=50 ? dp : 0.f);
+            float change = fabsf(mean_pwm()-base);
+            clean &= p.height_valid && rc.tracking_height && rc.target.height_m==neutral.target.height_m &&
+                     p.vertical.lateral==0.f && !p.vertical.rejected;
+            if (i<=0 || !dp) clean &= change<=1.f;
+            if (i<=0 || i>151) recovery &= p.vertical.recenter==0.f;
+            if (i==125) recovery &= fabsf(p.vertical.recenter-.52f)<.01f;
+            if (i>0 && i<=100) pulse &= p.vertical.recenter==1.f;
+            if (i==50 && dp) pulse &= dp*(mean_pwm()-base)>0.f;
+            // Include the entire fade and 1.4 s after it, not just the pulse.
+            if (i>0) pulse &= change<=35.f;
+            if (i==500) recovery &= change<=5.f;
+        }
+    }
+    check(clean, "XY release: both axes, both signs, fixed target and no spurious collective");
+    check(pulse, "XY release: +/-1 Pa for 200 ms, peak including rebound <=35 permille");
+    check(recovery, "XY release: finite fade, residual <=5 permille after 2 s");
+
+    // Check cancellation, early disturbances, and real inertial acceleration.
+    motor=start; p=initial; rc=neutral; now=t0;
+    rc.sticks.roll=78;
+    p.attitude.q=(Quat){.w=.98480775f,.x=.17364818f};
+    Sample tilted={.a={0,.34202014f,.93969262f}};
+    for (int i=1; i<=50; ++i) xy_sample(tilted,i,0.f);
+    rc.sticks.roll=50;
+    Drive held=motor; Pipeline before=p; Remote centered=rc;
+    const unsigned released_at=now;
+    for (int sign=-1; sign<=1; sign+=2) {
+        motor=held; p=before; rc=centered; now=released_at;
+        Sample rising=tilted;
+        rising.a.y*=1.f+.1f*sign;
+        rising.a.z*=1.f+.1f*sign;
+        xy_sample(rising,1,0.f);
+        check(p.vertical.recenter==1.f && sign*p.vertical.vz>.003f && sign*(mean_pwm()-base)<0.f,
+              "XY release: genuine vertical acceleration acts on first tick");
+        rc.sticks.lift=50+sign*30;
+        xy_sample(tilted,2,0.f);
+        check(!p.vertical.recenter && !rc.tracking_height && sign*p.output.vz_sp>0.f,
+              "XY release: lift command immediately restores ordinary weighting");
+        motor=held; p=before; rc=centered; now=released_at;
+        p.vertical.z+=sign*.1f;
+        xy_sample(tilted,1,0.f);
+        check(!p.vertical.recenter, "XY release: preserve feedback for pre-existing height error");
+    }
+    motor=held; p=before; rc=centered; now=released_at;
+    for (int i=1; i<=130; ++i) xy_sample(tilted,1,0.f); // no fresh pressure
+    check(!p.height_valid && !p.vertical.recenter && rc.target.manual_collective,
+          "XY release: no extension of barometer timeout");
+}
+
 int main(void)
 {
     switch (CASE) {
@@ -938,13 +1034,14 @@ int main(void)
     case 9: independent_height_and_yaw(); break;
     case 10: height_response(); break;
     case 11: yaw_recovery(); break;
+    case 12: recenter(); break;
     }
     *(volatile uint32_t*)0x50000004 = failed + invalid;
     for (;;) {}
 }
 """
 if __name__ == "__main__":
-    for case, base in [(i, 300) for i in range(9)] + [(9, 280), (9, 350), (9, 370), (10, 280), (11, 280)]:
+    for case, base in [(i, 300) for i in range(9)] + [(9, 280), (9, 350), (9, 370), (10, 280), (11, 280), (12, 350)]:
         status = run_test(f"#define CASE {case}\n" + HARNESS, "../../ToyRC/src/sticks",
                           "control_tick", "remote", "pipeline", "attitude", "vertical", "cascade",
                           "drive", defines=("MANUAL_THROTTLE=1", "ENABLE_MOTORS=1", "DRIVE_idle=0",

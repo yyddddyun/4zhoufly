@@ -36,7 +36,35 @@ static float clamp(float x, float lo, float hi)
 void drive_stop(Drive *s, Remote *rc, Pipeline *p, uint32_t reason)
 {
     remote_disarm(rc, p); // preserves a latched emergency
+    p->vertical.recenter = 0.f;
     *s = (Drive){.report = {.live = FW_MANUAL, .reason = reason}};
+}
+
+// At constant horizontal speed the accelerometer alone may not detect motion.
+// Use the last measured tilt and the current stick edge BEFORE fusing pressure.
+// Only reduce pressure weight briefly. Never change the held height or PWM here.
+static void update_recenter(Drive *s, const Remote *rc, Pipeline *p, float lift, float dt)
+{
+    const float cos5 = .9961947f;
+    const float confirm_s = .080f, settle_s = .400f, fade_s = .200f;
+    if (rc->safety != RC_ARMED || !rc->tracking_height || lift != 0.f ||
+        s->handoff || s->climb_release || !p->height_valid || p->vertical.age > .15f ||
+        p->attitude.R[2][2] < tilt_fade_cos) {
+        s->lean_s = s->recenter_s = 0.f;
+    } else {
+        s->recenter_s = fmaxf(0.f, s->recenter_s - dt);
+        if (stick_direction(rc->sticks.roll) || stick_direction(rc->sticks.pitch)) {
+            s->lean_s = p->attitude.R[2][2] < cos5 ? fminf(confirm_s, s->lean_s + dt) : 0.f;
+        } else {
+            // If already off height or moving vertically, the new pressure may
+            // be the recovery from an earlier disturbance. Keep full feedback.
+            if (s->lean_s >= confirm_s && fabsf(p->vertical.z - rc->target.height_m) <= .05f &&
+                fabsf(p->vertical.vz) <= .15f)
+                s->recenter_s = settle_s + fade_s;
+            s->lean_s = 0.f;
+        }
+    }
+    p->vertical.recenter = fminf(1.f, s->recenter_s / fade_s);
 }
 
 static bool landing_contact(const Drive *s, const Remote *rc, const Pipeline *p,
@@ -129,7 +157,7 @@ static float recover_yaw(Drive *s, const Remote *rc, const ControlOut *o,
     s->yaw_release = 0.f;
     // Do not delay pilot turns or rate braking. If the measured spin is
     // already as large as the outer-loop request, give the rate loop priority.
-    if (rc->sticks.yaw < 45 || rc->sticks.yaw > 55 || climb < previous_climb ||
+    if (stick_direction(rc->sticks.yaw) || climb < previous_climb ||
         y * o->rate_sp_dps.z <= 0.f || fabsf(gyro_z) >= fabsf(o->rate_sp_dps.z)) return y;
 
     float room = (s->collective - FLOOR) * .001f; // previous tick's lower rail
@@ -206,14 +234,15 @@ static void mix_pwm(Drive *s, Allocation *a, const Pipeline *p, float base,
     update_collective(s, base + 1000.f * h, ceiling, transfer, dt);
 
     // Direct sum unless a motor would hit a rail. Independent clipping can
-    // reverse (M2+M4)-(M1+M3). A single nonnegative scale on R/P/Y preserves
+    // reverse (M1+M3)-(M2+M4). A single nonnegative scale on R/P/Y preserves
     // both diagonal sums around C and all three signs, without a yaw quota.
     float c = s->collective;
     if (high > CEILING - c) a->scale = (CEILING - c) / high;
     if (low > c - FLOOR) a->scale = fminf(a->scale, (c - FLOOR) / low);
     float yaw = 1000.f * a->scale * p->output.torque.z;
-    pair_pwm(s, a, MOTOR_PIN_FR, MOTOR_PIN_RL, c - yaw);
-    pair_pwm(s, a, MOTOR_PIN_FL, MOTOR_PIN_RR, c + yaw);
+    // Positive FLU yaw increases the clockwise rotors (M1/M3, top view).
+    pair_pwm(s, a, MOTOR_PIN_FR, MOTOR_PIN_RL, c + yaw);
+    pair_pwm(s, a, MOTOR_PIN_FL, MOTOR_PIN_RR, c - yaw);
     for (unsigned i = 0; i < 4; ++i)
         a->delta[i] = (s->report.duty[i] - base) * .001f;
 }
@@ -227,13 +256,14 @@ Allocation drive_tick(Drive *s, Remote *rc, Pipeline *p, uint32_t now, float dt,
         drive_stop(s, rc, p, D_TIMING);
     s->last_tick = now;
     remote_update(rc, p, now, dt);
+    float lift = remote_lift(rc);
+    update_recenter(s, rc, p, lift, dt);
 
     // Estimate first: capture THIS sample's height, then run both loops once.
     pipeline_estimate(p, imu, dt, fresh, pa, rc->target.stationary_bench);
     // remote_update saw the previous sample. Require level on the release tick too.
     if (!was_armed && rc->safety == RC_ARMED && !(p->attitude.R[2][2] >= .966f))
         remote_disarm(rc, p);
-    float lift = remote_lift(rc);
     if (rc->safety == RC_ARMED && !s->lift_started && lift > 0.f) {
         s->ground_valid = p->height_valid && p->vertical.age <= .15f;
         s->ground_m = p->vertical.z;

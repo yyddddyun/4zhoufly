@@ -29,7 +29,7 @@
 ## 改代码看这里
 
 - **参数**：[PID 增益](src/pid_tuning.h) · [怠转和 PWM 范围](profiles/manual_1s.json) · [机身轴与电机编号](src/config.h)
-- **姿态抖动采集**：[250 Hz 记录](src/pid_trace.c) → 停机后 nRF 回传 → [串口接收和分析](tools/pid_radio.py)。VS Code 运行「ToyFC: nRF 姿态 PID 采集」。默认接收模块 9600 8N1，[操作与字段](docs/guide.md#nrf-姿态-pid-采集)。不改 PID，不通过串口发送控制命令。
+- **定高和姿态采集**：默认以 50 Hz [记录](src/pid_trace.c)定高时首次持续打右杆至少 80 ms 后回中前后的数据，也可切换为 250 Hz 姿态记录。VS Code 运行「ToyFC: nRF 定高 / 姿态 PID 采集（串口只读，停机回传）」。默认接收模块 9600 8N1，停机后由[接收脚本](tools/pid_radio.py)保存 CSV。详见[操作与字段](docs/guide.md#nrf-定高--姿态-pid-采集)。
 - **定高调参**：[pid_tuning.h](src/pid_tuning.h) 中 `vz_pid` 是垂速内环，I 只在回中定高时累积。`vz_release_per_s` 管上推收杆减油速度，`vz_brake_ff` 管下降收杆前馈，`xy_vz_lead_s` 管横移定高时的竖直加速度反馈。任一设 0 可单独关闭，均不改变高度锁存点。
 - **偏航**：[角速度内环](src/cascade.c) 仅偏航用 rad/s，横滚、俯仰仍用 °/s。[混控](src/drive.c) 在下降收杆时分拍恢复因低油门受限的航向纠偏（`yaw_release_per_s`），不延迟主动打偏航杆。某路超出 PWM 范围时等比例收小三轴差速。大偏航修正可能让一对电机降到零。
 - **250 Hz 主循环**：[bench.c](src/bench.c) → [手动油门、定高和混控](src/drive.c) → [TIM2 输出](src/drive_pwm.c)

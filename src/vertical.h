@@ -11,6 +11,7 @@ typedef struct {
     float ref_sum, candidate_z, candidate_age;
     float baro_residual;  // signed, persistent height innovation (m); not an output filter
     float lateral;        // 0..1: measured lateral maneuver, for pressure weighting only
+    float recenter;       // 0..1: temporary pressure downweighting requested by altitude hold
     uint8_t ref_count, confirmations;
 } Vertical;
 

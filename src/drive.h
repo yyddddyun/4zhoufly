@@ -41,6 +41,8 @@ typedef struct {
     bool climb_release;     // transient downward slew only, never delays adding duty
     float brake_mps;        // recent reduction of requested descent speed
     float move_az;          // filtered world-up acceleration during lateral motion
+    float lean_s;           // continuous commanded tilt in settled altitude hold
+    float recenter_s;       // time left to ease pressure back in after stick release
     float yaw_release;      // signed temporary heading correction limit, duty fraction
 #if RF_PID_TRACE && RF_PID_HEIGHT
     // Observations only. Preserve this tick's values before clamping / I rollback.
